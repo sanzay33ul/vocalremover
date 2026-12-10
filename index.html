@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vocal Splitter</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@700&family=Inter:wght@400;600&display=swap">
+<style>
+:root{--bg:#f3f5fa;--card:#fff;--fg:#151a2d;--mute:#5a6178;--line:#d5d9e6;--voice:#d6336c;--band:#2b59c3}
+@media (prefers-color-scheme:dark){:root{--bg:#101320;--card:#191d2e;--fg:#eceef7;--mute:#9aa1ba;--line:#2e344b;--voice:#ff6b9d;--band:#7aa2ff;color-scheme:dark}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 Inter,system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:48px 16px;display:flex;flex-direction:column;gap:20px}
+h1{font:700 clamp(2.2rem,8vw,3.4rem)/1.05 "Bricolage Grotesque",system-ui,sans-serif;margin:0}
+h1 .v{color:var(--voice)}h1 .b{color:var(--band)}
+p{margin:0;color:var(--mute)}
+#drop{display:block;border:2px dashed var(--line);border-radius:14px;background:var(--card);padding:40px 20px;text-align:center;cursor:pointer}
+#drop.over,#drop:hover,#drop:focus-within{border-color:var(--band)}
+#drop.busy{opacity:.5;pointer-events:none}
+#drop strong{display:block;font-size:1.15rem}
+#file{position:absolute;opacity:0;width:1px;height:1px}
+progress{width:100%;height:10px;accent-color:var(--band)}
+.track{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px}
+.track h2{margin:0;font-size:1.05rem}
+#vt h2{color:var(--voice)}#it h2{color:var(--band)}
+canvas{width:100%;height:56px}audio{width:100%}
+a.dl{align-self:flex-start;color:var(--fg);font-weight:600}
+#error{color:var(--voice);font-weight:600}
+small{color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Split a song into <span class="v">voice</span> and <span class="b">music</span></h1>
+  <p>Pick a song and get two files: the vocals, and the instrumental. Your song stays on your device.</p>
+  <label id="drop">
+    <strong>Choose a song or drop it here</strong>
+    <small>MP3, WAV, M4A and other formats your browser can play, up to 10 minutes</small>
+    <input type="file" id="file" accept="audio/*">
+  </label>
+  <div id="work" hidden>
+    <p id="status" role="status"></p>
+    <progress id="bar" max="1"></progress>
+  </div>
+  <p id="error" role="alert" hidden></p>
+  <section id="vt" class="track" hidden><h2>Vocals</h2><canvas></canvas><audio controls></audio><a class="dl">Download vocals (WAV)</a></section>
+  <section id="it" class="track" hidden><h2>Instrumental</h2><canvas></canvas><audio controls></audio><a class="dl">Download instrumental (WAV)</a></section>
+  <small>The first run downloads the AI model (about 172 MB). A computer with an up-to-date Chrome or Edge works best. Without graphics acceleration, one song can take many minutes. Only split songs you have the right to use.</small>
+</main>
+
+<script type="text/js-worker" id="worker">
+const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/';
+let processor;
+
+async function getModel(url) {
+  let cache;
+  try { cache = await caches.open('vocal-splitter-model'); const hit = await cache.match(url); if (hit) return hit.arrayBuffer(); } catch {}
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('Model download failed (' + res.status + ').');
+  const total = +res.headers.get('Content-Length') || 180e6;
+  const reader = res.body.getReader(), chunks = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); got += value.length;
+    postMessage({ status: `Downloading the AI model: ${Math.round(got / 1e6)} MB`, progress: Math.min(got / total, 1) });
+  }
+  const blob = new Blob(chunks);
+  try { await cache.put(url, new Response(blob)); } catch {}
+  return blob.arrayBuffer();
+}
+
+onmessage = async ({ data: { left, right } }) => {
+  try {
+    if (!processor) {
+      postMessage({ status: 'Starting up' });
+      const ort = await import(ORT + 'ort.webgpu.min.mjs');
+      const { DemucsProcessor, CONSTANTS } = await import('https://cdn.jsdelivr.net/npm/demucs-web@1.0.2/src/index.js');
+      ort.env.wasm.wasmPaths = ORT;
+      if (!self.crossOriginIsolated) ort.env.wasm.numThreads = 1;
+      const p = new DemucsProcessor({ ort });
+      const model = await getModel(CONSTANTS.DEFAULT_MODEL_URL);
+      postMessage({ status: 'Loading the model' });
+      await p.loadModel(model);
+      processor = p;
+    }
+    processor.onProgress = ({ currentSegment, totalSegments }) => {
+      const total = Math.max(totalSegments, currentSegment);
+      postMessage({ status: `Splitting: part ${currentSegment} of ${total}`, progress: currentSegment / total });
+    };
+    postMessage({ status: 'Splitting. The first part takes the longest.' });
+    const { vocals } = await processor.separate(left, right);
+    // Instrumental is everything left after removing the voice
+    for (let i = 0; i < left.length; i++) { left[i] -= vocals.left[i]; right[i] -= vocals.right[i]; }
+    postMessage({ done: { vocals: [vocals.left, vocals.right], music: [left, right] } });
+  } catch (e) {
+    postMessage({ error: String(e.message || e) });
+  }
+};
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+let worker, busy = false, name = 'song';
+
+function wav([l, r]) {
+  const n = l.length, v = new DataView(new ArrayBuffer(44 + n * 4));
+  const text = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); v.setUint32(4, 36 + n * 4, true); text(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true);
+  v.setUint32(24, 44100, true); v.setUint32(28, 176400, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true);
+  text(36, 'data'); v.setUint32(40, n * 4, true);
+  const s = x => Math.max(-1, Math.min(1, x)) * 32767;
+  for (let i = 0; i < n; i++) { v.setInt16(44 + i * 4, s(l[i]), true); v.setInt16(46 + i * 4, s(r[i]), true); }
+  return new Blob([v], { type: 'audio/wav' });
+}
+
+function show(id, channels, label) {
+  const box = $(id); box.hidden = false;
+  const a = box.querySelector('a'), audio = box.querySelector('audio');
+  if (a.href) URL.revokeObjectURL(a.href);
+  a.href = audio.src = URL.createObjectURL(wav(channels));
+  a.download = `${name} - ${label}.wav`;
+  const c = box.querySelector('canvas'), w = c.width = 600, h = c.height = 56, g = c.getContext('2d');
+  g.fillStyle = getComputedStyle(box.querySelector('h2')).color;
+  const d = channels[0], step = Math.max(1, Math.floor(d.length / 200));
+  for (let x = 0; x < 200; x++) {
+    let peak = 0;
+    for (let i = x * step; i < (x + 1) * step && i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+    const y = Math.max(2, Math.min(1, peak) * h);
+    g.fillRect(x * 3, (h - y) / 2, 2, y);
+  }
+}
+
+function finish(error) {
+  busy = false; $('drop').classList.remove('busy'); $('work').hidden = true;
+  $('error').hidden = !error; $('error').textContent = error || '';
+}
+
+function status(text, progress) {
+  $('work').hidden = false; $('status').textContent = text;
+  if (progress === undefined) $('bar').removeAttribute('value'); else $('bar').value = progress;
+}
+
+function startWorker() {
+  const url = URL.createObjectURL(new Blob([$('worker').textContent], { type: 'text/javascript' }));
+  worker = new Worker(url, { type: 'module' });
+  const crash = () => { worker.terminate(); worker = null; finish('The splitter stopped. Try a shorter song, or use Chrome or Edge on a computer.'); };
+  worker.onerror = crash;
+  worker.onmessage = ({ data }) => {
+    if (data.error) { worker.terminate(); worker = null; finish('Could not split this song. ' + data.error); }
+    else if (data.done) { show('vt', data.done.vocals, 'vocals'); show('it', data.done.music, 'instrumental'); finish(); }
+    else status(data.status, data.progress);
+  };
+}
+
+async function split(file) {
+  if (!file || busy || location.protocol === 'file:') return;
+  busy = true; $('drop').classList.add('busy');
+  $('error').hidden = $('vt').hidden = $('it').hidden = true;
+  name = file.name.replace(/\.[^.]+$/, '');
+  status('Reading ' + file.name);
+  let audio;
+  try { audio = await new OfflineAudioContext(2, 1, 44100).decodeAudioData(await file.arrayBuffer()); }
+  catch { return finish('This file could not be read as audio. Try an MP3 or WAV.'); }
+  if (audio.duration > 600) return finish('This song is longer than 10 minutes. Trim it and try again.');
+  const left = audio.getChannelData(0).slice();
+  const right = audio.getChannelData(Math.min(1, audio.numberOfChannels - 1)).slice();
+  if (!worker) startWorker();
+  worker.postMessage({ left, right }, [left.buffer, right.buffer]);
+}
+
+if (location.protocol === 'file:') {
+  finish('This page does not work when opened straight from a file. Put it on a web host, or run a local server.');
+  $('drop').classList.add('busy'); $('file').disabled = true;
+}
+
+$('file').onchange = e => { split(e.target.files[0]); e.target.value = ''; };
+addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('over'); });
+addEventListener('dragleave', () => $('drop').classList.remove('over'));
+addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('over'); split(e.dataTransfer.files[0]); });
+</script>
+</body>
+</html>
